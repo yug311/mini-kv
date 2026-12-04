@@ -1,7 +1,14 @@
 import pytest
 
 from mini_kv.resp import (
-    NULL, OK, ProtocolError, bulk, error, integer, parse_command, parse_int,
+    NULL,
+    OK,
+    ProtocolError,
+    bulk,
+    error,
+    integer,
+    parse_command,
+    parse_int,
 )
 
 

@@ -1,0 +1,4 @@
+[lint]
+# E4/E7/E9: basic Python errors. F: unused imports and undefined names.
+# I: import sorting.
+select = ["E4", "E7", "E9", "F", "I"]
