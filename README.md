@@ -48,6 +48,9 @@ redis-cli -p 6380 GET name              # "alice"
 | `EXPIRE key seconds` | `1` if the key exists, else `0`. Zero or negative deletes the key now. |
 | `PING` | `PONG` |
 
+Optional flag: `--max-keys N` makes it a cache: when full, the least recently used key is evicted (logged as a `DEL`, so evicted keys stay gone after a restart).
+Replication: start a second server with --replicaof HOST:PORT to run it as a read-only follower of a leader.
+
 Full details are in [DESIGN.md](DESIGN.md).
 Design decisions and the alternatives I rejected are in [docs/adr/](docs/adr/).
 
@@ -71,6 +74,7 @@ flowchart LR
 - **Expiry survives restarts.** The log stores an absolute deadline (`PEXPIREAT key <unix ms>`), never "10 seconds from now". Expired keys are removed lazily on read and by a background sweep.
 - **One thread, no locks.** A single asyncio event loop runs each command to completion, so commands can't interleave. Real Redis uses the same model.
 - **Flush policy.** `--fsync always` (default) flushes to disk before every reply. `--fsync everysec` flushes once a second: faster, but a power loss can lose up to about a second of acknowledged writes. On macOS the log uses `F_FULLFSYNC`, because plain `fsync` there doesn't force the disk cache to flush.
+- **LRU eviction.** Evictions go through the same log-first path as any write. Recency isn't logged, so after a restart it's rebuilt from write order. See [ADR 0005](docs/adr/0005-lru-eviction.md).
 
 ## Testing
 
@@ -93,9 +97,26 @@ I checked that the tests catch bugs by planting them on purpose: removing log tr
 Latest long run on my machine: `python -m scripts.crash_test --cycles 100 --fsync always` → 15,473 acknowledged writes across 100 `kill -9` cycles, 0 lost. Process crashes only, not power loss.
 CI (GitHub Actions) runs lint, all tests, and the Docker build on every push.
 
+## Benchmarks
+
+Measured with `redis-benchmark` (50 clients, no pipelining, 1,000 random keys, `-t set,get`) on an arm64 Mac running Python 3.14.5, against real Redis 8.12.0 with its append-only file turned on and the matching flush setting. Two runs each; ranges show the lowest and highest. Reproduce with `bash scripts/benchmark.sh`.
+
+| Server and flush policy | SET req/s | SET p50 latency | GET req/s |
+|---|---|---|---|
+| mini-kv, `always` (5,000 requests) | 344 to 346 | 152 ms | 64,100 to 64,900 |
+| Redis, `appendfsync always` (5,000 requests) | 7,850 to 8,760 | 5.8 to 6.0 ms | 102,000 to 111,000 |
+| mini-kv, `everysec` (100,000 requests) | 43,000 to 44,200 | 1.1 ms | 65,400 to 69,300 |
+| Redis, `appendfsync everysec` (100,000 requests) | 133,700 to 144,500 | 0.2 ms | 141,200 to 147,700 |
+
+What this shows:
+- **The durability tradeoff is large.** In mini-kv, `everysec` handles about 125x more SETs per second than `always`, at the price of possibly losing up to about a second of acknowledged writes on power loss. Redis shows the same tradeoff, about 17x.
+- **mini-kv is slower than Redis.** With `everysec` it does about a third of Redis's SET throughput and roughly half its GET throughput. That's expected for Python on a single event loop against optimized C.
+- **In `always` mode the gap is much larger (over 20x on SET), and I have not isolated why.** Candidates: mini-kv does one flush per write, while Redis may be able to share a flush between several writes; and mini-kv uses `F_FULLFSYNC` on macOS, which may be stricter than what Redis does there. Neither is confirmed.
+- Compare mini-kv to Redis within a row pair, not across flush policies, because the request counts differ. These numbers come from one laptop and say nothing about Linux servers.
+
 ## Limitations
 
-- **Not Redis-compatible.** It implements five commands and the RESP framing, nothing else (no pipelining-specific optimizations, no auth, no replication, no data types beyond strings).
+- **Not Redis-compatible.** It implements five commands and the RESP framing, nothing else (no pipelining-specific optimizations, no auth, replication is async-only with manual failover (see ADR 0006), no data types beyond strings).
 - **Power loss is reasoned about, not tested.** `kill -9` proves no acknowledged write is lost when the process dies. It can't prove what happens if the whole machine loses power, which is where the `always` and `everysec` policies differ.
 - **The log only grows.** There is no compaction yet, and recovery reads the whole log into memory at startup.
 - **No graceful shutdown.** The server ignores SIGTERM, so `docker stop` waits 10 seconds and then kills it. No data is lost, because crash safety doesn't depend on a clean exit.

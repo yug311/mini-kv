@@ -1,6 +1,7 @@
 """In-memory store with key expiry."""
 import heapq
 import time
+from collections import OrderedDict
 
 
 def now_ms():
@@ -10,13 +11,14 @@ def now_ms():
 class Store:
     def __init__(self, clock=now_ms):
         self.clock = clock
-        self.data = {}      # key -> value
+        self.data = OrderedDict()  # key -> value, least recently used first
         self.expires = {}   # key -> absolute expiry time (ms)
         self._heap = []     # (expiry_ms, key), may contain stale entries
 
     # ---- raw operations: no clock checks. Used by log replay. ----
     def set(self, key, value):
         self.data[key] = value
+        self.data.move_to_end(key)  # a write counts as "used"
         self.expires.pop(key, None)
 
     def delete(self, key):
@@ -40,7 +42,14 @@ class Store:
 
     def get(self, key):
         self._drop_if_expired(key)
-        return self.data.get(key)
+        if key not in self.data:
+            return None
+        self.data.move_to_end(key)  # a read counts as "used"
+        return self.data[key]
+
+    def oldest_key(self):
+        """The least recently used key, or None if the store is empty."""
+        return next(iter(self.data), None)
 
     def exists(self, key):
         self._drop_if_expired(key)

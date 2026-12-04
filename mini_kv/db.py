@@ -20,17 +20,34 @@ def apply_record(store, args):
 
 
 class Database:
-    def __init__(self, store, wal):
+    def __init__(self, store, wal, max_keys=0):
         self.store = store
         self.wal = wal
+        self.max_keys = max_keys  # 0 means unlimited
+        self.evictions = 0
+        self.listeners = []     # replicas: called with every committed record
+        self.read_only = False  # True on a follower
 
     @classmethod
-    def open(cls, path, policy="always", clock=None):
+    def open(cls, path, policy="always", clock=None, max_keys=0):
         store = Store(clock) if clock else Store()
         wal = WAL(path, policy)
         count, discarded = wal.recover(lambda args: apply_record(store, args))
         store.purge_all_expired()
-        return cls(store, wal), count, discarded
+        db = cls(store, wal, max_keys)
+        db._evict_down_to(max_keys)  # handles restarting with a smaller limit
+        return db, count, discarded
+
+    def _evict_down_to(self, limit):
+        """Evict least-recently-used keys until at most `limit` keys remain.
+        Each eviction is logged as a DEL first, so it survives a restart."""
+        if not self.max_keys or len(self.store.data) <= limit:
+            return
+        self.store.sweep()  # drop already-expired keys before touching live ones
+        while len(self.store.data) > limit:
+            victim = self.store.oldest_key()
+            self._commit([b"DEL", victim])
+            self.evictions += 1
 
     def execute(self, args):
         try:
@@ -42,9 +59,11 @@ class Database:
             return error("internal error")
 
     def _commit(self, record):
-        # THE RULE: log first (and fsync), memory second. Reply happens after.
+        # THE RULE: log first (and fsync), memory second, replicas and reply after.
         self.wal.append(encode_payload(record))
         apply_record(self.store, record)
+        for send in self.listeners:
+            send(record)
 
     @staticmethod
     def _arity_error(name):
@@ -53,6 +72,9 @@ class Database:
     def _dispatch(self, args):
         name = args[0].upper()
         n = len(args)
+
+        if self.read_only and name in (b"SET", b"DEL", b"EXPIRE"):
+            return error("read-only replica: send writes to the leader")
 
         if name == b"PING":
             return PONG if n == 1 else self._arity_error(name)
@@ -65,6 +87,8 @@ class Database:
         if name == b"SET":
             if n != 3:
                 return self._arity_error(name)
+            if args[1] not in self.store.data:  # a new key might need room
+                self._evict_down_to(self.max_keys - 1)
             self._commit([b"SET", args[1], args[2]])
             return OK
 
